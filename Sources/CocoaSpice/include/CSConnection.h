@@ -61,6 +61,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// When enabled, gstreamer is used to provide audio input/output. Defaults to disabled
 @property (nonatomic, assign) BOOL audioEnabled;
 
+/// When enabled, the host's default microphone is sent to the guest while the guest is recording.
+///
+/// Defaults to disabled. While disabled the host microphone is never opened and the guest records silence.
+/// Needs `audioEnabled`. Can be changed at any time, from any thread; a recording already in progress in the
+/// guest switches between silence and the microphone. The caller must hold the system's microphone permission
+/// before enabling this, otherwise opening the microphone makes the system ask.
+@property (atomic, assign) BOOL microphoneEnabled;
+
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Create a new TCP connection

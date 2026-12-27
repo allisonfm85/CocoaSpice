@@ -41,7 +41,111 @@
 
 @end
 
-@implementation CSConnection
+@implementation CSConnection {
+    // Microphone gate. Everything here is only touched on the SPICE context.
+    SpiceChannel *_recordChannel; // strong reference while set
+    BOOL _microphoneAllowed;      // the applied value of microphoneEnabled
+    BOOL _guestRecording;         // the guest has its recording device open
+    gint _recordFormat;
+    gint _recordChannels;
+    gint _recordFrequency;
+}
+
+@synthesize microphoneEnabled = _microphoneEnabled;
+
+#pragma mark - Microphone gate
+
+// spice-gtk connects the record channel by itself and opens the microphone from its own "record-start"
+// handler. These handlers are connected when the channel first appears, before spice-gtk's, so GObject
+// runs them first and they can stop the signal from ever reaching it.
+
+static void cs_record_start(SpiceChannel *channel, gint format, gint channels, gint frequency, gpointer data)
+{
+    CSConnection *self = (__bridge CSConnection *)data;
+
+    self->_guestRecording = YES;
+    self->_recordFormat = format;
+    self->_recordChannels = channels;
+    self->_recordFrequency = frequency;
+    if (self->_microphoneAllowed) {
+        NSLog(@"[CocoaSpice] guest started recording: microphone on");
+    } else {
+        NSLog(@"[CocoaSpice] guest started recording: microphone is off, sending silence");
+        g_signal_stop_emission_by_name(channel, "record-start");
+    }
+}
+
+static void cs_record_stop(SpiceChannel *channel, gpointer data)
+{
+    CSConnection *self = (__bridge CSConnection *)data;
+
+    self->_guestRecording = NO;
+    NSLog(@"[CocoaSpice] guest stopped recording");
+}
+
+static void cs_record_attach(CSConnection *self, SpiceChannel *channel)
+{
+    if (self->_recordChannel) {
+        return;
+    }
+    self->_recordChannel = g_object_ref(channel);
+    self->_guestRecording = NO;
+    g_signal_connect(channel, "record-start", G_CALLBACK(cs_record_start), (__bridge void *)self);
+    g_signal_connect(channel, "record-stop", G_CALLBACK(cs_record_stop), (__bridge void *)self);
+}
+
+static void cs_record_detach(CSConnection *self)
+{
+    SpiceChannel *channel = self->_recordChannel;
+
+    if (!channel) {
+        return;
+    }
+    self->_recordChannel = NULL;
+    self->_guestRecording = NO;
+    g_signal_handlers_disconnect_by_func(channel, G_CALLBACK(cs_record_start), (__bridge void *)self);
+    g_signal_handlers_disconnect_by_func(channel, G_CALLBACK(cs_record_stop), (__bridge void *)self);
+    g_object_unref(channel);
+}
+
+static void cs_record_apply(CSConnection *self, BOOL allowed)
+{
+    if (self->_microphoneAllowed == allowed) {
+        return;
+    }
+    self->_microphoneAllowed = allowed;
+    NSLog(@"[CocoaSpice] microphone switched %@", allowed ? @"on" : @"off");
+    if (!self->_recordChannel || !self->_guestRecording) {
+        return;
+    }
+    // The guest is recording right now, so start or stop the microphone under it.
+    if (allowed) {
+        g_signal_emit_by_name(self->_recordChannel, "record-start",
+                              self->_recordFormat, self->_recordChannels, self->_recordFrequency);
+    } else {
+        g_signal_emit_by_name(self->_recordChannel, "record-stop");
+        // Only the microphone stopped. The guest still has its device open.
+        self->_guestRecording = YES;
+    }
+}
+
+- (BOOL)microphoneEnabled {
+    @synchronized (self) {
+        return _microphoneEnabled;
+    }
+}
+
+- (void)setMicrophoneEnabled:(BOOL)microphoneEnabled {
+    @synchronized (self) {
+        _microphoneEnabled = microphoneEnabled;
+    }
+    [CSMain.sharedInstance asyncWith:^{
+        // Read again here so that the last value set always wins.
+        cs_record_apply(self, self.microphoneEnabled);
+    }];
+}
+
+#pragma mark - SPICE callbacks
 
 static void cs_main_channel_event(SpiceChannel *channel, SpiceChannelEvent event,
                                gpointer data)
@@ -244,6 +348,12 @@ static void cs_channel_new(SpiceSession *s, SpiceChannel *channel, gpointer data
         }
     }
 
+    if (SPICE_IS_RECORD_CHANNEL(channel)) {
+        SPICE_DEBUG("new record channel");
+        // Only gated here. spice-gtk connects it, once audio is enabled.
+        cs_record_attach(self, channel);
+    }
+
     if (SPICE_IS_PORT_CHANNEL(channel)) {
         SPICE_DEBUG("new port channel");
         CSPort *port = [[CSPort alloc] initWithChannel:SPICE_PORT_CHANNEL(channel)];
@@ -282,6 +392,11 @@ static void cs_channel_destroy(SpiceSession *s, SpiceChannel *channel, gpointer 
     if (SPICE_IS_PLAYBACK_CHANNEL(channel)) {
         SPICE_DEBUG("zap audio channel");
         self.spiceAudio = NULL;
+    }
+    
+    if (SPICE_IS_RECORD_CHANNEL(channel) && self->_recordChannel == channel) {
+        SPICE_DEBUG("zap record channel");
+        cs_record_detach(self);
     }
     
     if (SPICE_IS_PORT_CHANNEL(channel)) {
@@ -405,6 +520,7 @@ end:
         g_signal_handlers_disconnect_by_func(spiceSession, G_CALLBACK(cs_channel_new), data);
         g_signal_handlers_disconnect_by_func(spiceSession, G_CALLBACK(cs_channel_destroy), data);
         g_signal_handlers_disconnect_by_func(spiceSession, G_CALLBACK(cs_connection_destroy), data);
+        cs_record_detach(self);
         for (NSInteger i = self.channels.count-1; i >= 0; i--) {
             CSChannel* wrap = self.channels[i];
             cs_channel_destroy(spiceSession, wrap.spiceChannel, data);
